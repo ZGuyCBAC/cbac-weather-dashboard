@@ -786,11 +786,9 @@ def swe_accumulations(df, source, end_time, burial_date, bad_times):
     return result
 
 
-stations = pd.read_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stations.csv'), dtype={'synoptic_id': str})
+stations = pd.read_csv('stations.csv', dtype={'synoptic_id': str})
 stations.loc[stations['station'] == 'Carbonate Hill', 'synoptic_id'] = 'CBCBH'
 token = os.getenv('SYNOPTIC_TOKEN', '')
-if not token:
-    token = st.secrets.get('SYNOPTIC_TOKEN', '')
 
 mode = st.radio('Analysis window', ['5 AM', '5 PM', 'Current', 'Historical'], horizontal=True)
 chosen_date = None
@@ -1402,3 +1400,6 @@ st.caption('QC limits: snow depth ±4 in/h; SWE ±0.4 in/h; temperature ±25°F/
            'Wind direction is a speed-weighted 16-point compass average for the preceding 12 hours. '
            'SNOTEL SWE and snow-depth changes are net changes, not measured new snowfall. '
            'Isolated spikes are interpolated only when adjacent observations agree; persistent errors remain flagged. Historical data availability depends on upstream services. USGS observations are retrieved directly; missing or stale data remain blank.')
+
+st.markdown('---')
+st.caption('Zach Guy / Crested Butte Avalanche Center')
