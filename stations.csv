@@ -1,0 +1,13 @@
+zone,station,synoptic_id,elevation_ft,source,notes
+Northwest Mountains,Irwin Guides,CAIRW,10423,CAIC/Synoptic,
+Northwest Mountains,Lake Irwin USGS,385303107060301,10618,USGS,USGS instantaneous values
+Northwest Mountains,Schofield Pass,737,10700,NRCS SNOTEL,
+Northwest Mountains,Elkton,CAELT,11147,CAIC/Synoptic,Precipitation rather than SWE
+Northwest Mountains,Scarp Ridge,CASCP,11985,CAIC/Synoptic,Wind/temp only
+Northwest Mountains,Cinnamon,CACNM,12301,CAIC/Synoptic,Wind/temp only
+Southeast Mountains,Butte,380,10190,NRCS SNOTEL,
+Southeast Mountains,Upper Taylor,1141,10710,NRCS SNOTEL,
+Southeast Mountains,CBMR,CACB1,11300,CAIC/Synoptic,Wind station; currently not operational
+Southeast Mountains,Castle Peak,1326,11510,NRCS SNOTEL,
+Southeast Mountains,Taylor Pass,390012106455401,12239,USGS,USGS instantaneous values
+Southeast Mountains,Carbonate Hill,CACBH,12703,CAIC/Synoptic,Wind/temp only
