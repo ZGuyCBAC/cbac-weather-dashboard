@@ -1,4 +1,5 @@
-import os
+import re
+from html import unescape
 import math
 from io import StringIO
 from datetime import datetime, timedelta, time, date
@@ -12,7 +13,9 @@ import plotly.graph_objects as go
 
 MT = ZoneInfo('America/Denver')
 UTC = ZoneInfo('UTC')
-SYNOPTIC_BASE = 'https://api.synopticdata.com/v2'
+CAIC_TABLE = 'https://stations.avalanche.state.co.us/tabular.php'
+CAIC_IDS = {'Irwin Guides': 'CAIRW', 'Elkton': 'CAELT', 'Scarp Ridge': 'CASCP',
+            'Cinnamon': 'CACNM', 'Carbonate Hill': 'CACBH', 'CBMR': 'CACB1'}
 USGS_IV_BASE = 'https://waterservices.usgs.gov/nwis/iv/'
 USGS_SITES = {'Lake Irwin USGS': '385303107060301', 'Taylor Pass': '390012106455401'}
 
@@ -66,43 +69,87 @@ def analysis_end(mode, chosen_date=None):
     return anchor
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def synoptic_timeseries(station_id, start, end, token):
-    if not token:
+# CAIC authorized access to its public hourly observation tables. The table
+# lists local Mountain Time and English units. Only original readings are used:
+# Sno24 and Pcp24 are rolling values, NOT cumulative gauge measurements.
+CAIC_FIELDS = {
+    'Temp': 'air_temp_set_1',
+    'Spd': 'wind_speed_set_1',
+    'Dir': 'wind_direction_set_1',
+    'Gst': 'wind_gust_set_1',
+    'SnoHt': 'snow_depth_set_1',
+    'SWE': 'snow_water_equiv_set_1',
+    'PcpAc': 'precip_accumulated_set_1',
+    'Pcp1': 'precip_intervals_set_1',
+}
+
+
+def parse_caic_table(html):
+    """Parse the fixed-column preformatted table, preserving missing fields."""
+    header = re.search(r'<font[^>]*>\s*Date\s+Time\s*([^<]*)</font>', html, re.I)
+    if not header:
+        raise ValueError('CAIC observation table not recognized')
+    fields = unescape(header.group(1)).split()
+    selected = {i: CAIC_FIELDS[k] for i, k in enumerate(fields) if k in CAIC_FIELDS}
+    if not selected:
         return pd.DataFrame()
-    params = {
-        'stid': station_id,
-        'start': start.astimezone(UTC).strftime('%Y%m%d%H%M'),
-        'end': end.astimezone(UTC).strftime('%Y%m%d%H%M'),
-        'vars': 'air_temp,wind_speed,wind_direction,wind_gust,precip,snow_depth,snow_water_equiv',
-        'precip': 1,
-        'units': 'english',
-        'token': token,
-    }
+    rows = []
+    for line in re.findall(r'<span[^>]*>(.*?)</span>', html, re.I | re.S):
+        parts = unescape(line).split()
+        # Date is YYYY Mon DD hh:mm am/pm, then one token per column.
+        # An unrecognized row is skipped rather than shifting its measurements.
+        if len(parts) != 5 + len(fields):
+            continue
+        try:
+            local = datetime.strptime(' '.join(parts[:5]), '%Y %b %d %I:%M %p')
+        except ValueError:
+            continue
+        row = {'time': local}
+        for i, col in selected.items():
+            try:
+                value = float(parts[5+i])
+                row[col] = value if np.isfinite(value) and value > -9999 else np.nan
+            except ValueError:
+                row[col] = np.nan
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows)
+    # CAIC has no offset in its display. Drop the ambiguous fall-back hour
+    # rather than assign an incorrect UTC time to an observation.
+    frame['time'] = pd.to_datetime(frame['time']).dt.tz_localize(
+        MT, ambiguous='NaT', nonexistent='NaT').dt.tz_convert(UTC)
+    if 'wind_direction_set_1' in frame:
+        frame.loc[~frame['wind_direction_set_1'].between(0, 360), 'wind_direction_set_1'] = np.nan
+    return (frame.dropna(subset=['time']).dropna(how='all', subset=list(selected.values()))
+            .drop_duplicates('time', keep='first').sort_values('time').reset_index(drop=True))
+
+
+def temperature_windows(mode):
+    """Return (low hours, high hours) for the selected analysis mode."""
+    if mode in ('5 AM', 'Historical'):
+        return 12, 24
+    if mode == '5 PM':
+        return 24, 12
+    return 24, 24
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def caic_timeseries(station_id, end_hour):
+    # 72 hours covers the 48-hour snow-estimator baseline and QC lookback.
+    # None of these CAIC stations currently reports SWE, so there is no need
+    # to download months of gauge history for the PWL or storm-SWE products.
+    # The hour-rounded cache key avoids a new request on every Current rerun.
     try:
-        response = requests.get(f'{SYNOPTIC_BASE}/stations/timeseries', params=params, timeout=35)
+        response = requests.get(CAIC_TABLE, params={
+            'st': station_id, 'date': end_hour.astimezone(MT).strftime('%Y-%m-%d %H'),
+            'unit': 'e', 'area': 'caic', 'range': 72,
+        }, headers={'User-Agent': 'CBAC-Weather-Dashboard/1.0 (approved weather data retrieval)'}, timeout=30)
         response.raise_for_status()
-        payload = response.json()
-        found = payload.get('STATION', [])
-        if not found:
-            st.warning(f"Synoptic {station_id}: {payload.get('SUMMARY', {}).get('RESPONSE_MESSAGE', 'No data')}")
-            return pd.DataFrame()
-        obs = found[0].get('OBSERVATIONS', {})
-        frame = pd.DataFrame({'time': pd.to_datetime(obs.get('date_time', []), errors='coerce', utc=True)})
-        for key, values in obs.items():
-            if key != 'date_time' and isinstance(values, list) and len(values) == len(frame):
-                frame[key] = pd.to_numeric(values, errors='coerce')
-        # English units from Synoptic report wind in knots; convert to mph.
-        units = payload.get('UNITS', {})
-        if str(units.get('wind_speed', '')).lower() in ('knots', 'knot', 'kt', 'kts'):
-            if 'wind_speed_set_1' in frame:
-                frame['wind_speed_set_1'] *= 1.15078
-        if str(units.get('wind_gust', '')).lower() in ('knots', 'knot', 'kt', 'kts'):
-            if 'wind_gust_set_1' in frame:
-                frame['wind_gust_set_1'] *= 1.15078
-        return frame.dropna(subset=['time']).sort_values('time').reset_index(drop=True)
+        return parse_caic_table(response.text)
     except Exception as exc:
-        st.warning(f'Synoptic {station_id}: {exc}')
+        # Do not surface raw URLs, parameters, response bodies, or credentials.
+        st.warning(f'CAIC {station_id}: observation retrieval failed ({type(exc).__name__}).')
         return pd.DataFrame()
 
 
@@ -129,7 +176,7 @@ def snotel_timeseries(station_id, hours_back):
             frame[col] = pd.to_numeric(frame[col], errors='coerce')
         return frame.dropna(subset=['time']).sort_values('time').reset_index(drop=True)
     except Exception as exc:
-        st.warning(f'NRCS SNOTEL {station_id}: {exc}')
+        st.warning(f'NRCS SNOTEL {station_id}: observation retrieval failed ({type(exc).__name__}).')
         return pd.DataFrame()
 
 
@@ -208,7 +255,7 @@ def usgs_timeseries(site_id, start, end):
         frame = frame.sort_index().resample('1h').last().dropna(how='all')
         return frame.reset_index().rename(columns={'index': 'time'})
     except Exception as exc:
-        st.warning(f'USGS {site_id}: {exc}')
+        st.warning(f'USGS {site_id}: observation retrieval failed ({type(exc).__name__}).')
         return pd.DataFrame()
 
 
@@ -304,12 +351,14 @@ def synoptic_precip(df, start, end):
     # intervals wholly inside the analysis window, when boundaries are covered.
     intervals = synoptic_column(df, ['precip_intervals'])
     if intervals:
-        segment = df.loc[(df['time'] > start) & (df['time'] <= end), ['time', intervals]].dropna()
-        if not segment.empty:
-            # Avoid reporting incomplete windows as complete totals.
-            if (segment['time'].min() - start <= pd.Timedelta(hours=2)
-                    and end - segment['time'].max() <= pd.Timedelta(hours=2)):
-                return max(0.0, float(segment[intervals].clip(lower=0).sum()))
+        end_hour = pd.Timestamp(end).floor('h')
+        hours = int(round((end - start).total_seconds() / 3600))
+        targets = pd.date_range(end=end_hour, periods=hours, freq='h')
+        series = hourly_observations(df, intervals, targets)
+        # CAIC Pcp1 is a one-hour total, not a running gauge amount.
+        # Missing hourly totals are unknown, never silently assumed zero.
+        if len(series) == hours and series.notna().all():
+            return max(0.0, float(series.sum()))
     return None
 
 
@@ -327,6 +376,7 @@ def qc_sensor_columns(df, source):
             (['snow_water_equiv', 'snow_water_equivalent'], 'SWE', 0.4),
             (['air_temp'], 'Temperature', 25.0),
             (['precip_accumulated', 'precip_accum'], 'Precipitation', 0.4),
+            (['precip_intervals'], 'Hourly precipitation', None),
             (['wind_speed'], 'Wind speed', None),
             (['wind_gust'], 'Wind gust', None),
         ]:
@@ -365,17 +415,32 @@ def quality_control(df, source, end):
             if pd.isna(value):
                 continue
             reason = None
-            if label == 'Wind speed' and (value < 0 or value > 90):
+            if label == 'Hourly precipitation' and abs(value) > 0.4 + 1e-8:
+                reason = 'hourly precipitation outside ±0.4 in'
+            elif label == 'Wind speed' and (value < 0 or value > 90):
                 reason = 'outside 0–90 mph'
             elif label == 'Wind gust' and (value < 0 or value > 140):
                 reason = 'outside 0–140 mph'
             elif label == 'Wind speed' and i > 0:
                 # Compare consecutive raw hourly readings; a rejected spike must
                 # not make subsequent ordinary readings appear to be new spikes.
-                previous = vals.iloc[i - 1]
-                elapsed = (clean['time'].iloc[i] - clean['time'].iloc[i - 1]).total_seconds() / 3600
-                if pd.notna(previous) and 0 < elapsed <= 1.5 and (value - previous) > 50 * elapsed:
-                    reason = f'+{value - previous:.1f} mph in {elapsed:.2f} h (limit +50 mph/h)'
+                previous_idx = i - 1
+                stamp = clean['time'].iloc[i]
+                elapsed = (stamp - clean['time'].iloc[previous_idx]).total_seconds() / 3600
+                subhourly = elapsed < 0.75
+                if subhourly:
+                    # Some CAIC stations report every 15 minutes. Compare with
+                    # the reading one hour earlier instead of extrapolating a
+                    # short-term fluctuation into an hourly speed increase.
+                    target = stamp - pd.Timedelta(hours=1)
+                    j = clean['time'].searchsorted(target)
+                    candidates = [k for k in (j-1, j) if 0 <= k < i]
+                    if candidates:
+                        previous_idx = min(candidates, key=lambda k: abs(clean['time'].iloc[k] - target))
+                        elapsed = (stamp - clean['time'].iloc[previous_idx]).total_seconds() / 3600
+                previous = vals.iloc[previous_idx]
+                if pd.notna(previous) and 0.75 <= elapsed <= 1.5 and (value - previous) > (50 if subhourly else 50 * elapsed):
+                    reason = f'+{value - previous:.1f} mph in {elapsed:.2f} h (limit +50 mph per hourly comparison)'
             elif label == 'Precipitation' and last_good_idx is not None:
                 elapsed = (clean['time'].iloc[i] - clean['time'].iloc[last_good_idx]).total_seconds() / 3600
                 delta = value - vals.iloc[last_good_idx]
@@ -480,7 +545,7 @@ def mask_flagged_summaries(result, bad_times, source, df, end):
     temp_col = 'air_temp' if source == 'NRCS SNOTEL' else synoptic_column(df, ['air_temp'])
     depth_col = 'snow_depth' if source == 'NRCS SNOTEL' else synoptic_column(df, ['snow_depth'])
     swe_col = 'swe' if source == 'NRCS SNOTEL' else synoptic_column(df, ['snow_water_equiv', 'snow_water_equivalent'])
-    precip_col = 'precip_accum' if source == 'NRCS SNOTEL' else synoptic_column(df, ['precip_accumulated', 'precip_accum'])
+    precip_col = 'precip_accum' if source == 'NRCS SNOTEL' else synoptic_column(df, ['precip_accumulated', 'precip_accum', 'precip_intervals'])
     wind_col = synoptic_column(df, ['wind_speed']) if source != 'NRCS SNOTEL' else None
     for hours in (12, 24):
         start = end_utc - timedelta(hours=hours)
@@ -491,11 +556,8 @@ def mask_flagged_summaries(result, bad_times, source, df, end):
             if window_has_flags(bad_times, col, start, end_utc):
                 result[key] = None
         if window_has_flags(bad_times, temp_col, start, end_utc):
-            if hours == 12:
-                result['Overnight Low °F'] = None
-                result['12h High °F'] = None
-            result['24h Low °F'] = None
-            result['24h High °F'] = None
+            result[f'{hours}h Low °F'] = None
+            result[f'{hours}h High °F'] = None
         if window_has_flags(bad_times, wind_col, start, end_utc):
             result[f'{hours}h Wind Dir'] = None
     for col, key in [(depth_col, 'Snow Depth (in)'), (swe_col, 'SWE (in)')]:
@@ -538,7 +600,7 @@ def summarize(df, end, source):
     overnight = numeric_window(df, temp, start12, end_utc)
     day = numeric_window(df, temp, start24, end_utc)
     result = {
-        'Overnight Low °F': whole(overnight.min()) if not overnight.empty else None,
+        '12h Low °F': whole(overnight.min()) if not overnight.empty else None,
         '12h High °F': whole(overnight.max()) if not overnight.empty else None,
         '24h Low °F': whole(day.min()) if not day.empty else None,
         '24h High °F': whole(day.max()) if not day.empty else None,
@@ -620,6 +682,26 @@ def hourly_observations(df, col, hour_index):
         return pd.Series(index=hour_index, dtype=float)
     readings['time'] = pd.to_datetime(readings['time'], utc=True)
     readings = readings.sort_values('time').drop_duplicates('time', keep='last')
+    if col.startswith('precip_intervals'):
+        return readings.set_index('time')[col].reindex(hour_index).astype(float)
+    # Subhourly CAIC wind readings: use all observations in the preceding
+    # hour, not just one 15-minute reading. Regular hourly stations are unchanged.
+    if col in ('wind_speed_set_1', 'wind_direction_set_1') and len(readings) > 1:
+        if readings['time'].diff().median() < pd.Timedelta(minutes=35):
+            if col == 'wind_speed_set_1':
+                return readings.set_index('time')[col].resample('h', closed='right', label='right').mean().reindex(hour_index)
+            if 'wind_speed_set_1' not in df.columns:
+                return pd.Series(index=hour_index, dtype=float)
+            pair = df[['time', col, 'wind_speed_set_1']].dropna().copy()
+            pair = pair.loc[pair[col].between(0, 360) & (pair['wind_speed_set_1'] > 0)]
+            if pair.empty:
+                return pd.Series(index=hour_index, dtype=float)
+            radians = np.deg2rad(pair[col])
+            pair['x'] = np.sin(radians) * pair['wind_speed_set_1']
+            pair['y'] = np.cos(radians) * pair['wind_speed_set_1']
+            vector = pair.set_index('time')[['x', 'y']].resample('h', closed='right', label='right').sum(min_count=1)
+            direction = np.degrees(np.arctan2(vector['x'], vector['y'])) % 360
+            return direction.where(np.hypot(vector['x'], vector['y']) > 1e-8).reindex(hour_index)
     target = pd.DataFrame({'time': hour_index})
     matched = pd.merge_asof(target, readings, on='time', direction='nearest',
                             tolerance=pd.Timedelta(minutes=35))
@@ -630,10 +712,11 @@ def estimate_zone_snowfall(station_records, end_time):
     """Hourly station SWE + temperature, maximum zone hourly mean wind.
 
     Missing/flagged intervals are never silently treated as zero snowfall.
-    A high-water baseline prevents SWE sensor dips/rebounds from adding snow.
+    Each analysis period uses its own net SWE change as the liquid budget.
+    Hourly gains distribute that budget for temperature and wind adjustments.
     """
     end_hour = end_time.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-    hours = pd.date_range(end=end_hour, periods=49, freq='h', tz='UTC')
+    hours = pd.date_range(end=end_hour, periods=25, freq='h', tz='UTC')
     zone_winds = []
     for record in station_records:
         df = record['clean']
@@ -654,23 +737,26 @@ def estimate_zone_snowfall(station_records, end_time):
         # Only fall back to cumulative precip when SWE isn't available at all.
         liquid_col = swe_col or ('precip_accum' if source == 'NRCS SNOTEL'
                                  else synoptic_column(df, ['precip_accumulated', 'precip_accum']))
+        interval_col = None if liquid_col else synoptic_column(df, ['precip_intervals'])
+        liquid_col = liquid_col or interval_col
         if not liquid_col or not temp_col:
             continue
         liquid = hourly_observations(df, liquid_col, hours)
         temp = hourly_observations(df, temp_col, hours)
-        # Only consecutive hourly observations can produce an increment.
-        # Running maximum stops an instrument dip/rebound being counted twice.
-        running_peak = liquid.cummax()
-        increment = running_peak.diff().clip(lower=0)
-        valid_pair = liquid.notna() & liquid.shift(1).notna()
-        increment = increment.where(valid_pair)
-        # If a sensor drops and rebounds below its old peak, assign 0, not new snow.
-        # Exclude QC-flagged endpoints, even if Stage 2 smoothed them.
+        if interval_col:
+            # The source already reports non-overlapping hourly liquid totals.
+            increment = liquid.clip(lower=0)
+        else:
+            # Hourly positive differences provide the timing of accumulation.
+            # Normalize them to the period's NET gain below so sensor dips and
+            # rebounds do not inflate the overall liquid budget.
+            increment = liquid.diff().clip(lower=0)
+        # Exclude unresolved QC-flagged endpoints.
         bad_times = record['bad_times'].get(liquid_col, set())
-        if bad_times:
-            bad_hours = set(pd.to_datetime(list(bad_times), utc=True).round('h'))
+        bad_hours = set(pd.to_datetime(list(bad_times), utc=True).round('h'))
+        if bad_hours:
             for i, stamp in enumerate(hours):
-                if stamp in bad_hours or (i > 0 and hours[i-1] in bad_hours):
+                if stamp in bad_hours or (not interval_col and i > 0 and hours[i-1] in bad_hours):
                     increment.iloc[i] = float('nan')
         snow = []
         for stamp in hours:
@@ -697,10 +783,37 @@ def estimate_zone_snowfall(station_records, end_time):
             segment = snowfall.iloc[-period:]
             n_valid = int(segment.notna().sum())
             n_required = math.ceil(period * 0.8)
-            record['stats'][f'{period}h Est. Snow (in)'] = (
-                whole(segment.sum()) if n_valid >= n_required else None
-            )
-            record['stats'][f'{period}h Snow Coverage'] = f'{n_valid}/{period}'
+            total = None
+            note = ''
+            if n_valid < n_required:
+                note = 'insufficient hourly coverage'
+            elif interval_col:
+                # Elkton reports direct one-hour precipitation totals.
+                total = float(segment.sum())
+            else:
+                start = hours[-period-1]
+                finish = hours[-1]
+                first, last = liquid.loc[start], liquid.loc[finish]
+                if (pd.isna(first) or pd.isna(last)
+                        or start in bad_hours or finish in bad_hours):
+                    note = 'missing or QC-rejected SWE/precip boundary'
+                else:
+                    net_gain = max(0.0, float(last - first))
+                    gross_gain = float(increment.iloc[-period:].sum())
+                    if net_gain <= 1e-8:
+                        total = 0.0
+                    elif gross_gain + 1e-8 < net_gain:
+                        # Some net increase happened during missing or rejected
+                        # intervals; don't assign it an invented hourly SLR.
+                        note = 'net liquid gain exceeds observed hourly gains'
+                    else:
+                        # Scale the hourly snowfall contributions by the ratio of
+                        # net liquid gain to gross positive hourly increments.
+                        # This preserves relative timing and avoids counting
+                        # a drop and recovery as extra total SWE.
+                        total = float(segment.sum()) * min(1.0, net_gain / gross_gain)
+            record['stats'][f'{period}h Est. Snow (in)'] = whole(total)
+            record['stats'][f'{period}h Snow Coverage'] = f'{n_valid}/{period}' + (f' ({note})' if note else '')
 
 
 # SWE accumulation products. The 0.25-inch threshold deliberately exceeds
@@ -787,8 +900,7 @@ def swe_accumulations(df, source, end_time, burial_date, bad_times):
 
 
 stations = pd.read_csv('stations.csv', dtype={'synoptic_id': str})
-stations.loc[stations['station'] == 'Carbonate Hill', 'synoptic_id'] = 'CBCBH'
-token = os.getenv('SYNOPTIC_TOKEN', '')
+# CAIC table identifiers are independent of the old Synoptic IDs.
 
 mode = st.radio('Analysis window', ['5 AM', '5 PM', 'Current', 'Historical'], horizontal=True)
 chosen_date = None
@@ -800,12 +912,13 @@ if mode == 'Historical':
         max_value=datetime.now(MT).date(),
     )
 end = analysis_end(mode, chosen_date)
+low_hours, high_hours = temperature_windows(mode)
+temp_low_col = f'{low_hours}h Low °F'
+temp_high_col = f'{high_hours}h High °F'
 st.info('Analysis ending: ' + end.strftime('%a %b %d, %Y · %I:%M %p %Z'))
-if not token:
-    st.warning('SYNOPTIC_TOKEN is not set. Synoptic stations will be empty.')
 
 COLUMN_ORDER = [
-    'Station', 'Elev (ft)', 'Status', 'Last Obs', 'Last Report', '24h Low °F', '24h High °F',
+    'Station', 'Elev (ft)', 'Status', 'Last Obs', 'Last Report', temp_low_col, temp_high_col,
     '12h SWE Δ (in)', '24h SWE Δ (in)', 'Storm SWE (in)', 'SWE on PWL (in)', '12h Est. Snow (in)', '24h Est. Snow (in)', '12h Precip (in)', '24h Precip (in)',
     '12h Depth Δ (in)', '24h Depth Δ (in)', '12h Wind (mph)', '12h Wind Dir',
     '12h Gust (mph)', '24h Wind (mph)', '24h Wind Dir', '24h Gust (mph)', 'Snow Depth (in)', 'SWE (in)',
@@ -816,7 +929,7 @@ VIEW_COLUMNS = {
     'Briefing': [
         'Station', 'Status', 'Last Obs', '12h Depth Δ (in)', '12h Est. Snow (in)', '12h SWE Δ (in)',
         '12h Precip (in)', '12h Wind (mph)', '12h Wind Dir',
-        '12h Gust (mph)', '24h Low °F', '24h High °F',
+        '12h Gust (mph)', temp_low_col, temp_high_col,
     ],
     'Snow': [
         'Station', 'Status', 'Last Obs', '12h Depth Δ (in)', '24h Depth Δ (in)',
@@ -832,7 +945,7 @@ VIEW_COLUMNS = {
         '12h Gust (mph)', '24h Wind (mph)', '24h Wind Dir', '24h Gust (mph)',
     ],
     'Temp': [
-        'Station', 'Status', 'Last Obs', '24h Low °F', '24h High °F',
+        'Station', 'Status', 'Last Obs', temp_low_col, temp_high_col,
     ],
     'All Data': COLUMN_ORDER,
     'Cams': ['Station'],  # Camera view is rendered separately from station tables.
@@ -1029,7 +1142,7 @@ def zone_wind_extremes(station_records, end_time):
     return winners
 
 
-def show_zone_summary(frame, station_records, end_time):
+def show_zone_summary(frame, station_records, end_time, low_hours, high_hours):
     """Six always-visible summary cards, calculated within each forecast zone."""
     wind = zone_wind_extremes(station_records, end_time)
     def mph_with_dir(metric):
@@ -1068,8 +1181,8 @@ def show_zone_summary(frame, station_records, end_time):
             ('Max gust · 12h', mph_with_dir(wind['gust'])),
         ]),
         ("Temperature: 10k' to 11.5k'", [
-            ('24h low range', zone_range(temperature_frame, '24h Low °F', suffix='°F')),
-            ('24h high range', zone_range(temperature_frame, '24h High °F', suffix='°F')),
+            (f'{low_hours}h low range', zone_range(temperature_frame, f'{low_hours}h Low °F', suffix='°F')),
+            (f'{high_hours}h high range', zone_range(temperature_frame, f'{high_hours}h High °F', suffix='°F')),
         ]),
     ]
     from html import escape
@@ -1098,7 +1211,7 @@ def show_zone_summary(frame, station_records, end_time):
 
 
 def column_group(col):
-    if col in ('24h Low °F', '24h High °F'):
+    if col in ('12h Low °F', '12h High °F', '24h Low °F', '24h High °F'):
         return '#eaf3ff'
     if 'Est. Snow' in col:
         return '#e4f5ee'
@@ -1235,10 +1348,18 @@ for zone in ['Northwest Mountains', 'Southeast Mountains']:
                 data = snotel_timeseries(sid, lookback_hours)
             elif name in USGS_SITES:
                 data = usgs_timeseries(USGS_SITES[name], history_start, end)
-            elif 'Synoptic' in source and sid not in ('', 'nan'):
-                data = synoptic_timeseries(sid, history_start, end, token)
+            elif name in CAIC_IDS:
+                source = 'CAIC'
+                # Query through the next local hour; the analysis itself never
+                # includes readings after the actual selected endpoint.
+                query_end = end.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+                if end.astimezone(UTC) > query_end:
+                    query_end += timedelta(hours=1)
+                data = caic_timeseries(CAIC_IDS[name], query_end)
             else:
                 data = pd.DataFrame()
+            if not data.empty:
+                data = data.loc[data['time'] <= end.astimezone(UTC)].copy()
             clean_data, qc_flags, bad_times = quality_control(data, source, end)
             stats = summarize(clean_data, end, source)
             if view == 'Wind' and source != 'NRCS SNOTEL' and not clean_data.empty:
@@ -1277,21 +1398,23 @@ for zone in ['Northwest Mountains', 'Southeast Mountains']:
         f"{row['Station']}: 12h {record['stats'].get('12h Snow Coverage', '0/12')}, "
         f"24h {record['stats'].get('24h Snow Coverage', '0/24')}"
         for row, record in zip(rows, station_records)
-        if record['stats'].get('24h Est. Snow (in)') is None
+        if (record['stats'].get('24h Est. Snow (in)') is None
+            or record['stats'].get('12h Est. Snow (in)') is None)
         and (('swe' in record['clean'].columns) or
              ('precip_accum' in record['clean'].columns) or
              synoptic_column(record['clean'], ['snow_water_equiv', 'snow_water_equivalent',
-                                                 'precip_accumulated', 'precip_accum']))
+                                                 'precip_accumulated', 'precip_accum', 'precip_intervals']))
     ]
     if missing_snow and view in ('Briefing', 'Snow', 'All Data'):
         with st.expander('Estimated snowfall: missing-data diagnostics'):
             st.write('Valid hourly intervals (at least 10/12 or 20/24 required). '
+                     'Net SWE estimates also require valid readings at both period boundaries. '
                      'Hours with unchanged SWE count as zero snowfall; gaps and QC-rejected '
                      'measurements do not.')
             for item in missing_snow:
                 st.write(item)
     display = pd.DataFrame(rows).reindex(columns=COLUMN_ORDER)
-    show_zone_summary(display, station_records, end)
+    show_zone_summary(display, station_records, end, low_hours, high_hours)
     shown = display[VIEW_COLUMNS[view]].copy()
     # Combine each mean wind speed with the matching period's vector direction.
     # Preserve numeric columns in display for summaries and QC.
@@ -1383,7 +1506,10 @@ for zone in ['Northwest Mountains', 'Southeast Mountains']:
             st.dataframe(pd.DataFrame(zone_qc), hide_index=True, use_container_width=True)
             st.caption('Isolated one-reading spikes are interpolated and marked as smoothed. Persistent or ambiguous errors remain excluded and affected summaries are withheld.')
         else:
-            st.write('No QC flags in the retrieved observations.')
+            if any(row['Status'] != '❌' for row in rows):
+                st.write('No QC flags in the retrieved observations. Stations with no recent data are not evaluated.')
+            else:
+                st.write('No recent observations available for QC.')
 
 st.sidebar.header('Controls')
 st.sidebar.caption('Observations cached for 15 minutes.')
@@ -1391,12 +1517,13 @@ if st.sidebar.button('Refresh observations'):
     st.cache_data.clear()
     st.rerun()
 st.caption('Est. Snow: experimental surface-temperature SLR adjusted by the strongest hourly average wind in the forecast zone. '
-           'Uses hourly SWE increases (precipitation where SWE is unavailable); ≥80% valid hourly coverage required. '
+           'Uses net SWE increase within each 12h/24h window, distributed across positive hourly changes for SLR adjustment; hourly precipitation where available instead of SWE. ≥80% valid hourly coverage required. '
            'Not measured snowfall. No wind data = temperature-only estimate.')
 st.caption('Storm SWE: experimental net SWE loading since the last 24-hour dry period, where meaningful accumulation means ≥0.25 in above the previous high-water mark. SWE on PWL: net SWE change since midnight Mountain Time on the selected burial date. Both depend on station coverage and are not measured new snowfall.')
 st.caption('Wind trend arrows (rolling 3h average, past 12h): ↑ = at least 15 mph above the starting 3h average; ↓ = at least 15 mph below; → = neither threshold reached. ↑↓ or ↓↑ = both thresholds reached, with the last arrow showing the most recent significant threshold crossing.')
+st.caption('Station feeds: CAIC public station tables (with permission), NRCS SNOTEL and USGS. CAIC hourly precipitation totals are summed; rolling 24-hour precipitation and snowfall are not treated as cumulative sensor readings.')
 st.caption('Last Obs: latest valid measurement of any type relative to the selected analysis time (including Historical). 🟢 ≤2 hours; 🟡 2–6 hours; 🔴 >6 hours. Blank means no valid observation. This is separate from QC.')
-st.caption('QC limits: snow depth ±4 in/h; SWE ±0.4 in/h; temperature ±25°F/h; precipitation ±0.4 in/h; wind speed >90 mph, wind-speed increase >50 mph/h, wind gust >140 mph, or continuously 0 mph for more than 12 hours. ' 
+st.caption('QC limits: snow depth ±4 in/h; SWE ±0.4 in/h; temperature ±25°F/h; precipitation ±0.4 in/h (CAIC hourly totals outside ±0.4 in are flagged); wind speed >90 mph, wind-speed increase >50 mph/h, wind gust >140 mph, or continuously 0 mph for more than 12 hours. ' 
            'Wind direction is a speed-weighted 16-point compass average for the preceding 12 hours. '
            'SNOTEL SWE and snow-depth changes are net changes, not measured new snowfall. '
            'Isolated spikes are interpolated only when adjacent observations agree; persistent errors remain flagged. Historical data availability depends on upstream services. USGS observations are retrieved directly; missing or stale data remain blank.')
