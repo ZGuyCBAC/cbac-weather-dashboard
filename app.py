@@ -1333,8 +1333,10 @@ POW_CAMS = {
 }
 
 
-def show_pow_cams(zone):
+def show_pow_cams(zone, snow_view=False):
     cameras = POW_CAMS.get(zone, [])
+    if snow_view:
+        cameras = [cam for cam in cameras if cam[0] != 'Upper East River']
     if not cameras:
         return
     for index in range(0, len(cameras), 2):
@@ -1527,7 +1529,7 @@ for zone in ['Northwest Mountains', 'Southeast Mountains']:
             st.caption('Powder cameras show current conditions only and are hidden in Historical mode.')
         else:
             st.caption('Powder cameras show current conditions, independent of the selected analysis time.')
-            show_pow_cams(zone)
+            show_pow_cams(zone, snow_view=True)
 
     if view == 'Wind':
         st.subheader('Wind roses')
