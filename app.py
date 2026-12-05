@@ -650,14 +650,19 @@ SLR_TEMP_POINTS = [(-10, 14), (0, 17), (5, 18), (10, 17),
 
 
 def estimated_slr(temp_f, wind_mph):
-    if pd.isna(temp_f) or temp_f > 32:
-        return None  # mixed precipitation / rain is not modeled
-    t = max(-10, min(32, float(temp_f)))
-    base = SLR_TEMP_POINTS[-1][1]
-    for (t0, r0), (t1, r1) in zip(SLR_TEMP_POINTS[:-1], SLR_TEMP_POINTS[1:]):
-        if t <= t1:
-            base = r0 + (r1 - r0) * (t - t0) / (t1 - t0)
-            break
+    if pd.isna(temp_f) or temp_f > 35:
+        return None  # above the warm-snow cutoff
+    if temp_f >= 32:
+        # Forecaster-selected warm-snow ratio, inclusive of 32–35°F.
+        base = 5.0
+    else:
+        # Preserve the original temperature interpolation below freezing.
+        t = max(-10, float(temp_f))
+        base = SLR_TEMP_POINTS[-1][1]
+        for (t0, r0), (t1, r1) in zip(SLR_TEMP_POINTS[:-1], SLR_TEMP_POINTS[1:]):
+            if t <= t1:
+                base = r0 + (r1 - r0) * (t - t0) / (t1 - t0)
+                break
     if wind_mph is None or pd.isna(wind_mph):
         factor = 1.0
     elif wind_mph < 10:
@@ -771,9 +776,9 @@ def estimate_zone_snowfall(station_records, end_time):
                 snow.append(0.0)
             elif pd.isna(t):
                 snow.append(float('nan'))
-            elif t > 32:
-                # Do not classify above-freezing liquid as snowfall. This is a
-                # conservative phase assumption, not a mixed-phase model.
+            elif t > 35:
+                # Treat liquid above 35°F as rain for this estimator.
+                # This is a phase assumption, not a mixed-phase model.
                 snow.append(0.0)
             else:
                 slr = estimated_slr(t, w)
@@ -1311,6 +1316,40 @@ def make_wind_rose(frame, station_name, analysis_end_time, hours):
     return fig
 
 
+# Powder cameras (still images and YouTube streams) grouped by forecast zone.
+POW_CAMS = {
+    'Northwest Mountains': [
+        ('Upper East River', 'https://www.youtube.com/embed/gsq6eUddqTE?autoplay=1&mute=1&playsinline=1',
+         'Current camera feed'),
+        ('Irwin Snow Stake', 'https://www.youtube.com/embed/Uj1ugWrfv3c?autoplay=1&mute=1&playsinline=1',
+         'Current camera feed'),
+    ],
+    'Southeast Mountains': [
+        ('CBMR Pow Cam', 'https://live9.brownrice.com/cam-images/crestedbuttepow.jpg',
+         'Cleared daily at 4 p.m. Mountain Time'),
+        ('CBMR Snow Stake', 'https://live9.brownrice.com/cam-images/crestedbuttesnowstake.jpg',
+         'Cleared daily at 5:45 a.m. Mountain Time'),
+    ],
+}
+
+
+def show_pow_cams(zone):
+    cameras = POW_CAMS.get(zone, [])
+    if not cameras:
+        return
+    for index in range(0, len(cameras), 2):
+        columns = st.columns(2)
+        for col, (name, url, caption) in zip(columns, cameras[index:index + 2]):
+            with col:
+                st.subheader(name)
+                if url.startswith('https://www.youtube.com/embed/'):
+                    import streamlit.components.v1 as components
+                    components.iframe(url, height=360, scrolling=False)
+                    st.caption(caption)
+                else:
+                    st.image(url, caption=caption, use_container_width=True)
+
+
 # Camera-only view: avoid unnecessary station API requests when watching webcams.
 if view == 'Cams':
     import streamlit.components.v1 as components
@@ -1320,10 +1359,12 @@ if view == 'Cams':
     st.header('Northwest Mountains')
     st.subheader('Robinson Basin')
     components.iframe('https://www.youtube.com/embed/XmLtwsTWUfI?autoplay=1&mute=1&playsinline=1', height=420, scrolling=False)
+    show_pow_cams('Northwest Mountains')
 
     st.header('Southeast Mountains')
     st.subheader('Gothic')
     components.iframe('https://www.youtube.com/embed/qiWEvBqVDps?autoplay=1&mute=1&playsinline=1', height=420, scrolling=False)
+    show_pow_cams('Southeast Mountains')
     st.caption('Videos request muted autoplay; your browser or YouTube may still require a click to start. Unmute using the player controls. Availability and live status depend on the source.')
     st.stop()
 
@@ -1481,6 +1522,13 @@ for zone in ['Northwest Mountains', 'Southeast Mountains']:
         },
     )
 
+    if view == 'Snow' and POW_CAMS.get(zone):
+        if mode == 'Historical':
+            st.caption('Powder cameras show current conditions only and are hidden in Historical mode.')
+        else:
+            st.caption('Powder cameras show current conditions, independent of the selected analysis time.')
+            show_pow_cams(zone)
+
     if view == 'Wind':
         st.subheader('Wind roses')
         rose_hours = st.segmented_control(
@@ -1518,6 +1566,7 @@ if st.sidebar.button('Refresh observations'):
     st.rerun()
 st.caption('Est. Snow: experimental surface-temperature SLR adjusted by the strongest hourly average wind in the forecast zone. '
            'Uses net SWE increase within each 12h/24h window, distributed across positive hourly changes for SLR adjustment; hourly precipitation where available instead of SWE. ≥80% valid hourly coverage required. '
+           'Base SLR is 5:1 from 32–35°F (before wind adjustment); above 35°F is treated as rain. '
            'Not measured snowfall. No wind data = temperature-only estimate.')
 st.caption('Storm SWE: experimental net SWE loading since the last 24-hour dry period, where meaningful accumulation means ≥0.25 in above the previous high-water mark. SWE on PWL: net SWE change since midnight Mountain Time on the selected burial date. Both depend on station coverage and are not measured new snowfall.')
 st.caption('Wind trend arrows (rolling 3h average, past 12h): ↑ = at least 15 mph above the starting 3h average; ↓ = at least 15 mph below; → = neither threshold reached. ↑↓ or ↓↑ = both thresholds reached, with the last arrow showing the most recent significant threshold crossing.')
