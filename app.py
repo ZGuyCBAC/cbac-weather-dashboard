@@ -3,6 +3,7 @@ from html import unescape
 import math
 from io import StringIO
 from datetime import datetime, timedelta, time, date
+import time as time_module
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -154,53 +155,100 @@ def caic_timeseries(station_id, end_hour):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _snotel_csv(station_id, hours_back):
-    # Cache only successful HTTP responses. Exceptions are deliberately allowed
-    # to propagate so a temporary NRCS failure does not cache an empty result.
+def _snotel_csv(station_id, start_offset, end_offset):
+    """Fetch and cache one short NRCS hourly-report segment.
+
+    Offsets are hours relative to the report's current time. For example,
+    (-168, -96) requests the 72-hour period between seven and four days ago.
+    Only successful responses are cached.
+    """
     url = (
         'https://wcc.sc.egov.usda.gov/reportGenerator/'
         'view_csv/customSingleStationReport/hourly/'
-        f'{station_id}:co:SNTL/-{hours_back},0/'
+        f'{station_id}:co:SNTL/{start_offset},{end_offset}/'
         'WTEQ::value,SNWD::value,PREC::value,TOBS::value'
     )
-    response = requests.get(
-        url,
-        headers={
-            'User-Agent': 'CBAC-Weather-Dashboard/1.0 (SNOTEL observation retrieval)',
-            'Accept': 'text/csv,text/plain,*/*',
-        },
-        timeout=60,
-    )
-    response.raise_for_status()
-    return response.text
+    headers = {
+        'User-Agent': 'CBAC-Weather-Dashboard/1.0 (SNOTEL observation retrieval)',
+        'Accept': 'text/csv,text/plain,*/*',
+    }
+    retryable_statuses = {429, 500, 502, 503, 504}
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, headers=headers, timeout=(15, 60))
+            if response.status_code in retryable_statuses:
+                response.raise_for_status()
+            response.raise_for_status()
+            return response.text
+        except requests.exceptions.HTTPError as exc:
+            last_error = exc
+            status = exc.response.status_code if exc.response is not None else None
+            if status not in retryable_statuses or attempt == 2:
+                raise
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_error = exc
+            if attempt == 2:
+                raise
+        # Brief exponential backoff: 1 second, then 2 seconds.
+        time_module.sleep(2 ** attempt)
+    raise last_error
 
 
 def snotel_timeseries(station_id, hours_back):
-    # NRCS hourly reports use HOURS, not days, for relative ranges.
-    try:
-        csv_text = _snotel_csv(station_id, hours_back)
-        raw = pd.read_csv(StringIO(csv_text), comment='#')
-        if raw.empty or len(raw.columns) < 5:
-            raise ValueError('No usable hourly data in NRCS report')
-        frame = raw.iloc[:, :5].copy()
-        frame.columns = ['time', 'swe', 'snow_depth', 'precip_accum', 'air_temp']
-        timestamps = pd.to_datetime(frame['time'], errors='coerce')
-        frame['time'] = timestamps.dt.tz_localize(MT, ambiguous='NaT', nonexistent='NaT').dt.tz_convert(UTC)
-        for col in ['swe', 'snow_depth', 'precip_accum', 'air_temp']:
-            frame[col] = pd.to_numeric(frame[col], errors='coerce')
-        return frame.dropna(subset=['time']).sort_values('time').reset_index(drop=True)
-    except requests.exceptions.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else 'unknown'
-        detail = ''
-        if exc.response is not None:
-            # Keep the diagnostic short; NRCS error pages can be very large.
-            detail = re.sub(r'\\s+', ' ', exc.response.text[:300]).strip()
-        suffix = f' — {detail}' if detail else ''
-        st.warning(f'NRCS SNOTEL {station_id}: HTTP {status}{suffix}')
-        return pd.DataFrame()
-    except Exception as exc:
-        st.warning(f'NRCS SNOTEL {station_id}: observation retrieval failed ({type(exc).__name__}: {exc})')
-        return pd.DataFrame()
+    """Retrieve SNOTEL history in 72-hour segments to limit NRCS report load.
+
+    Failed segments are retried by _snotel_csv. If a segment still fails, keep
+    the other successful segments and report the gap rather than discarding
+    the station's entire history.
+    """
+    chunk_hours = 72
+    frames = []
+    failed_segments = []
+    start_offset = -int(hours_back)
+
+    while start_offset < 0:
+        end_offset = min(start_offset + chunk_hours, 0)
+        try:
+            csv_text = _snotel_csv(station_id, start_offset, end_offset)
+            raw = pd.read_csv(StringIO(csv_text), comment='#')
+            if raw.empty or len(raw.columns) < 5:
+                raise ValueError('No usable hourly data in NRCS report segment')
+            frame = raw.iloc[:, :5].copy()
+            frame.columns = ['time', 'swe', 'snow_depth', 'precip_accum', 'air_temp']
+            timestamps = pd.to_datetime(frame['time'], errors='coerce')
+            frame['time'] = timestamps.dt.tz_localize(
+                MT, ambiguous='NaT', nonexistent='NaT'
+            ).dt.tz_convert(UTC)
+            for col in ['swe', 'snow_depth', 'precip_accum', 'air_temp']:
+                frame[col] = pd.to_numeric(frame[col], errors='coerce')
+            frame = frame.dropna(subset=['time'])
+            if not frame.empty:
+                frames.append(frame)
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 'unknown'
+            detail = ''
+            if exc.response is not None:
+                detail = re.sub(r'\s+', ' ', exc.response.text[:180]).strip()
+            failed_segments.append(f'{start_offset} to {end_offset}h: HTTP {status}' + (f' ({detail})' if detail else ''))
+        except Exception as exc:
+            failed_segments.append(
+                f'{start_offset} to {end_offset}h: {type(exc).__name__}: {exc}'
+            )
+        start_offset = end_offset
+
+    if failed_segments:
+        st.warning(
+            f'NRCS SNOTEL {station_id}: {len(failed_segments)} of '
+            f'{math.ceil(hours_back / chunk_hours)} history segments failed after retries. '
+            + '; '.join(failed_segments[:3])
+        )
+    if not frames:
+        return pd.DataFrame(columns=['time', 'swe', 'snow_depth', 'precip_accum', 'air_temp'])
+
+    combined = pd.concat(frames, ignore_index=True)
+    return (combined.drop_duplicates('time', keep='last')
+            .sort_values('time').reset_index(drop=True))
 
 
 @st.cache_data(ttl=900, show_spinner=False)
