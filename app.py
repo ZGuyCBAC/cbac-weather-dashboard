@@ -154,18 +154,32 @@ def caic_timeseries(station_id, end_hour):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def snotel_timeseries(station_id, hours_back):
-    # NRCS hourly reports use HOURS, not days, for relative ranges.
+def _snotel_csv(station_id, hours_back):
+    # Cache only successful HTTP responses. Exceptions are deliberately allowed
+    # to propagate so a temporary NRCS failure does not cache an empty result.
     url = (
         'https://wcc.sc.egov.usda.gov/reportGenerator/'
         'view_csv/customSingleStationReport/hourly/'
         f'{station_id}:co:SNTL/-{hours_back},0/'
         'WTEQ::value,SNWD::value,PREC::value,TOBS::value'
     )
+    response = requests.get(
+        url,
+        headers={
+            'User-Agent': 'CBAC-Weather-Dashboard/1.0 (SNOTEL observation retrieval)',
+            'Accept': 'text/csv,text/plain,*/*',
+        },
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.text
+
+
+def snotel_timeseries(station_id, hours_back):
+    # NRCS hourly reports use HOURS, not days, for relative ranges.
     try:
-        response = requests.get(url, timeout=60)
-        response.raise_for_status()
-        raw = pd.read_csv(StringIO(response.text), comment='#')
+        csv_text = _snotel_csv(station_id, hours_back)
+        raw = pd.read_csv(StringIO(csv_text), comment='#')
         if raw.empty or len(raw.columns) < 5:
             raise ValueError('No usable hourly data in NRCS report')
         frame = raw.iloc[:, :5].copy()
@@ -175,8 +189,17 @@ def snotel_timeseries(station_id, hours_back):
         for col in ['swe', 'snow_depth', 'precip_accum', 'air_temp']:
             frame[col] = pd.to_numeric(frame[col], errors='coerce')
         return frame.dropna(subset=['time']).sort_values('time').reset_index(drop=True)
+    except requests.exceptions.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 'unknown'
+        detail = ''
+        if exc.response is not None:
+            # Keep the diagnostic short; NRCS error pages can be very large.
+            detail = re.sub(r'\\s+', ' ', exc.response.text[:300]).strip()
+        suffix = f' — {detail}' if detail else ''
+        st.warning(f'NRCS SNOTEL {station_id}: HTTP {status}{suffix}')
+        return pd.DataFrame()
     except Exception as exc:
-        st.warning(f'NRCS SNOTEL {station_id}: observation retrieval failed ({type(exc).__name__}).')
+        st.warning(f'NRCS SNOTEL {station_id}: observation retrieval failed ({type(exc).__name__}: {exc})')
         return pd.DataFrame()
 
 
