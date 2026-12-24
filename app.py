@@ -155,13 +155,8 @@ def caic_timeseries(station_id, end_hour):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _snotel_csv(station_id, start_offset, end_offset):
-    """Fetch and cache one short NRCS hourly-report segment.
-
-    Offsets are hours relative to the report's current time. For example,
-    (-168, -96) requests the 72-hour period between seven and four days ago.
-    Only successful responses are cached.
-    """
+def _snotel_csv_success(station_id, start_offset, end_offset):
+    """Fetch one NRCS hourly-report segment; cache successful responses only."""
     url = (
         'https://wcc.sc.egov.usda.gov/reportGenerator/'
         'view_csv/customSingleStationReport/hourly/'
@@ -176,7 +171,9 @@ def _snotel_csv(station_id, start_offset, end_offset):
     last_error = None
     for attempt in range(3):
         try:
-            response = requests.get(url, headers=headers, timeout=(15, 60))
+            # Fail quickly when the NRCS host cannot be reached. A connection
+            # timeout is not helped by retrying every remaining history chunk.
+            response = requests.get(url, headers=headers, timeout=(5, 30))
             if response.status_code in retryable_statuses:
                 response.raise_for_status()
             response.raise_for_status()
@@ -186,13 +183,34 @@ def _snotel_csv(station_id, start_offset, end_offset):
             status = exc.response.status_code if exc.response is not None else None
             if status not in retryable_statuses or attempt == 2:
                 raise
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        except requests.exceptions.ConnectTimeout:
+            # Let the wrapper cache this failure briefly, then stop this
+            # station's remaining chunks in snotel_timeseries.
+            raise
+        except requests.exceptions.ReadTimeout as exc:
             last_error = exc
             if attempt == 2:
                 raise
-        # Brief exponential backoff: 1 second, then 2 seconds.
+        except requests.exceptions.ConnectionError:
+            # DNS/socket failures are also unlikely to improve by requesting
+            # every subsequent segment. Treat them like a connection timeout.
+            raise
         time_module.sleep(2 ** attempt)
     raise last_error
+
+
+def _snotel_csv(station_id, start_offset, end_offset):
+    """Return CSV, or None when this session recently failed to connect."""
+    failure_key = f'{station_id}:{start_offset}:{end_offset}'
+    failures = st.session_state.setdefault('_snotel_connection_failures', {})
+    if failures.get(failure_key, 0) > time_module.time():
+        return None
+    try:
+        return _snotel_csv_success(station_id, start_offset, end_offset)
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+        # Suppress repeat attempts for this segment for one minute on reruns.
+        failures[failure_key] = time_module.time() + 60
+        return None
 
 
 def snotel_timeseries(station_id, hours_back):
@@ -206,11 +224,19 @@ def snotel_timeseries(station_id, hours_back):
     frames = []
     failed_segments = []
     start_offset = -int(hours_back)
+    segments_attempted = 0
 
     while start_offset < 0:
         end_offset = min(start_offset + chunk_hours, 0)
+        segments_attempted += 1
         try:
             csv_text = _snotel_csv(station_id, start_offset, end_offset)
+            if csv_text is None:
+                failed_segments.append(
+                    f'{start_offset} to {end_offset}h: NRCS connection unavailable; '
+                    'skipped remaining history segments'
+                )
+                break
             raw = pd.read_csv(StringIO(csv_text), comment='#')
             if raw.empty or len(raw.columns) < 5:
                 raise ValueError('No usable hourly data in NRCS report segment')
@@ -238,11 +264,20 @@ def snotel_timeseries(station_id, hours_back):
         start_offset = end_offset
 
     if failed_segments:
-        st.warning(
-            f'NRCS SNOTEL {station_id}: {len(failed_segments)} of '
-            f'{math.ceil(hours_back / chunk_hours)} history segments failed after retries. '
-            + '; '.join(failed_segments[:3])
-        )
+        total_segments = math.ceil(hours_back / chunk_hours)
+        connection_stopped = any('skipped remaining history segments' in item for item in failed_segments)
+        if connection_stopped:
+            summary = (
+                f'NRCS SNOTEL {station_id}: connection unavailable; stopped after '
+                f'{segments_attempted} of {total_segments} history segments to avoid '
+                'repeated long timeouts. '
+            )
+        else:
+            summary = (
+                f'NRCS SNOTEL {station_id}: {len(failed_segments)} of '
+                f'{total_segments} history segments failed after retries. '
+            )
+        st.warning(summary + '; '.join(failed_segments[:3]))
     if not frames:
         return pd.DataFrame(columns=['time', 'swe', 'snow_depth', 'precip_accum', 'air_temp'])
 
